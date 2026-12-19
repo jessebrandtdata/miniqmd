@@ -1,0 +1,16 @@
+[project]
+name = "miniqmd"
+version = "0.1.0"
+description = "Minimal qmd-to-markdown renderer, one stdlib file"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest", "jupyter"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

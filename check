@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Repo check contract: exit 0 = green.
+set -euo pipefail
+cd "$(dirname "$0")"
+uv run --group dev pytest -q -rs
