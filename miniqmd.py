@@ -34,6 +34,21 @@ FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})\s*(.*?)\s*$")
 CHUNK_INFO_RE = re.compile(r"^\{([A-Za-z0-9_]+)(?:[\s,][^}]*)?\}$")
 ESCAPED_INFO_RE = re.compile(r"^\{\{([A-Za-z0-9_]+)(?:[\s,][^}]*)?\}\}$")
 OPTION_RE = re.compile(r"^#\|\s*([\w-]+)\s*:\s*(.*?)\s*$")
+CODE_SPAN_RE = re.compile(r"(`+).+?\1")
+QUARTO_SYNTAX = (
+    (re.compile(r"\{\{<"), "shortcode"),
+    (re.compile(r"\{#(?:fig|tbl|sec|eq|lst)-"), "cross-reference label"),
+    (re.compile(r"(?<![\w.@])@(?:fig|tbl|sec|eq|lst)-"), "cross-reference"),
+    (re.compile(r"^ {0,3}:{3,}\s*[^\s:]"), "fenced div"),
+)
+
+
+def _scan_syntax(line: str, number: int, file: str, warnings: list) -> None:
+    """Warn on Quarto markdown syntax miniqmd passes through but Quarto would transform."""
+    bare = CODE_SPAN_RE.sub("", line)
+    for pattern, feature in QUARTO_SYNTAX:
+        if pattern.search(bare):
+            warnings.append(UNSUPPORTED.format(file=file, line=number, feature=feature))
 
 
 class RenderError(Exception):
@@ -192,6 +207,7 @@ def parse_document(text: str, name: str) -> Document:
         if not match:
             if not pending:
                 pending_line = i + 1
+            _scan_syntax(line, i + 1, name, warnings)
             pending.append(line + "\n")
             i += 1
             continue
@@ -250,6 +266,10 @@ def parse_document(text: str, name: str) -> Document:
 
 DEFAULT_OPTIONS = {"echo": True, "eval": True, "output": True, "include": True}
 INLINE_RE = re.compile(r"`\{python\}\s+([^`]+?)`")
+
+
+class ParameterError(RenderError):
+    """-P values the document cannot take."""
 
 
 class StrictError(Exception):
@@ -325,7 +345,7 @@ def render(path, params: dict | None = None, strict: bool = False, warn: Callabl
     defaults = {**DEFAULT_OPTIONS, **doc.meta.get("execute", {})}
     has_parameters = any(isinstance(b, Chunk) and "parameters" in (b.options.get("tags") or []) for b in doc.blocks)
     if params and not has_parameters:
-        raise RenderError("parameters given but the document has no chunk tagged parameters")
+        raise ParameterError("parameters given but the document has no chunk tagged parameters")
 
     pieces = []
     if doc.meta.get("title") is not None:
@@ -376,3 +396,49 @@ def render(path, params: dict | None = None, strict: bool = False, warn: Callabl
     if strict and doc.warnings:
         raise StrictError(list(doc.warnings))
     return result
+
+
+def main(argv: list | None = None) -> int:
+    """Command line: python miniqmd.py render DOC.qmd [-o OUT.md | -o -] [-P key:value ...] [--strict]"""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="miniqmd", description="Render a subset of Quarto .qmd to markdown.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("render", help="render a .qmd to markdown")
+    command.add_argument("input", help="the .qmd document")
+    command.add_argument("-o", "--output", help="output file; - for stdout (default: the input with .md)")
+    command.add_argument("-P", dest="params", action="append", default=[], metavar="KEY:VALUE", help="a parameter")
+    command.add_argument("--strict", action="store_true", help="fail if anything is unsupported")
+    try:
+        args = parser.parse_args(argv)
+        params = dict(parse_param(item) for item in args.params)
+    except SystemExit as exit:
+        return 0 if exit.code == 0 else 2
+    except ValueError as error:
+        print(f"miniqmd: {error}", file=sys.stderr)
+        return 2
+    source = Path(args.input)
+    if not source.is_file():
+        print(f"miniqmd: no such file: {source}", file=sys.stderr)
+        return 2
+    try:
+        markdown = render(source, params=params or None, strict=args.strict)
+    except ParameterError as error:
+        print(f"miniqmd: {error}", file=sys.stderr)
+        return 2
+    except RenderError as error:
+        print(f"miniqmd: {error}", file=sys.stderr)
+        return 1
+    except StrictError as error:
+        print(f"miniqmd: {error}", file=sys.stderr)
+        return 1
+    if args.output == "-":
+        sys.stdout.write(markdown)
+    else:
+        target = Path(args.output) if args.output else source.with_suffix(".md")
+        target.write_text(markdown, encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
