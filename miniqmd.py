@@ -16,8 +16,16 @@ use quarto render for full features.
 """
 
 
+import ast
+import contextlib
+import io
+import os
 import re
+import sys
+import traceback
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
 
 UNSUPPORTED = "{file}:{line}: {feature} is not supported; use quarto render for full features"
 FRONT_MATTER_KEYS = {"title", "format", "jupyter", "execute"}
@@ -238,3 +246,133 @@ def parse_document(text: str, name: str) -> Document:
         i = end + 1
     flush()
     return Document(meta, blocks, warnings)
+
+
+DEFAULT_OPTIONS = {"echo": True, "eval": True, "output": True, "include": True}
+INLINE_RE = re.compile(r"`\{python\}\s+([^`]+?)`")
+
+
+class StrictError(Exception):
+    """Raised by render(strict=True) after a render that issued warnings."""
+
+    def __init__(self, warnings: list):
+        super().__init__(f"{len(warnings)} warning(s) under --strict")
+        self.warnings = warnings
+
+
+def parse_param(text: str) -> tuple:
+    """`key:value` as quarto render -P takes it; the value is read as a YAML scalar."""
+    key, sep, value = text.partition(":")
+    if not sep or not key.strip():
+        raise ValueError(f"parameter {text!r} is not key:value")
+    return key.strip(), parse_scalar(value)
+
+
+def _fenced(text: str, info: str = "") -> str:
+    """A code block for text, with a fence longer than any backtick run inside it."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    body = text if text.endswith("\n") else text + "\n"
+    return f"{fence}{' ' + info if info else ''}\n{body}{fence}"
+
+
+def _run(code: str, namespace: dict, filename: str) -> tuple:
+    """Run code as a Jupyter cell: (printed text, value of a trailing expression or None)."""
+    tree = ast.parse(code, filename)
+    tail = None
+    if tree.body and isinstance(tree.body[-1], ast.Expr):
+        tail = ast.Expression(tree.body.pop().value)
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        exec(compile(tree, filename, "exec"), namespace)
+        value = eval(compile(tail, filename, "eval"), namespace) if tail else None
+    return buffer.getvalue(), value
+
+
+def _inline(text: str, first_line: int, namespace: dict, file: str) -> str:
+    """Replace `{python} expr` in markdown text, outside code fences, with str(value)."""
+    out, fence = [], None
+    for offset, line in enumerate(text.splitlines(keepends=True)):
+        match = FENCE_RE.match(line.rstrip("\n"))
+        if fence:
+            if match and match.group(2)[0] == fence[0] and len(match.group(2)) >= len(fence) and not match.group(3):
+                fence = None
+            out.append(line)
+            continue
+        if match:
+            fence = match.group(2)
+            out.append(line)
+            continue
+
+        def evaluate(found, number=first_line + offset):
+            try:
+                return str(eval(found.group(1), namespace))
+            except Exception as error:
+                raise RenderError(f"{file}:{number}: inline expression {found.group(1)!r} raised {error!r}", number)
+
+        out.append(INLINE_RE.sub(evaluate, line))
+    return "".join(out)
+
+
+def render(path, params: dict | None = None, strict: bool = False, warn: Callable | None = None) -> str:
+    """Render the .qmd at path to markdown and return it."""
+    path = Path(path)
+    file = str(path)
+    warn = warn or (lambda message: print(message, file=sys.stderr))
+    doc = parse_document(path.read_text(encoding="utf-8"), file)
+    for message in doc.warnings:
+        warn(message)
+    defaults = {**DEFAULT_OPTIONS, **doc.meta.get("execute", {})}
+    has_parameters = any(isinstance(b, Chunk) and "parameters" in (b.options.get("tags") or []) for b in doc.blocks)
+    if params and not has_parameters:
+        raise RenderError("parameters given but the document has no chunk tagged parameters")
+
+    pieces = []
+    if doc.meta.get("title") is not None:
+        pieces.append(f"# {doc.meta['title']}")
+    namespace = {"__name__": "__main__"}
+    folder = str(path.resolve().parent)
+    saved_cwd, saved_path = os.getcwd(), list(sys.path)
+    try:
+        os.chdir(folder)
+        sys.path.insert(0, folder)
+        for block in doc.blocks:
+            if isinstance(block, Markdown):
+                pieces.append(_inline(block.text, block.line, namespace, file))
+                continue
+            options = {**defaults, **block.options}
+            shown = []
+            if options["echo"]:
+                shown.append(_fenced(block.code, "python"))
+            if options["eval"]:
+                try:
+                    printed, value = _run(block.code, namespace, f"<chunk at {file}:{block.line}>")
+                except Exception:
+                    raise RenderError(
+                        f"{file}:{block.line}: chunk raised an error\n{traceback.format_exc()}", block.line
+                    ) from None
+                if "parameters" in (block.options.get("tags") or []) and params:
+                    namespace.update(params)
+                if options["output"] == "asis":
+                    if printed.strip():
+                        shown.append(printed)
+                    if value is not None:
+                        shown.append(_fenced(repr(value)))
+                elif options["output"]:
+                    # Quarto writes printed text and a trailing value as two indented blocks with
+                    # only a blank line between, which markdown reads as one block.
+                    parts = [printed.rstrip("\n"), repr(value) if value is not None else ""]
+                    text = "\n\n".join(part for part in parts if part)
+                    if text:
+                        shown.append(_fenced(text))
+            if options["include"]:
+                pieces += shown
+    finally:
+        os.chdir(saved_cwd)
+        sys.path[:] = saved_path
+
+    parts = [piece.strip("\n") for piece in pieces]
+    result = "\n\n".join(part for part in parts if part.strip()) + "\n"
+    if strict and doc.warnings:
+        raise StrictError(list(doc.warnings))
+    return result
