@@ -16,7 +16,10 @@ and the advice to use `quarto render`.
 
 ## The subset
 
-- Front matter: `title`, `format: gfm`, `jupyter`, and `execute` defaults.
+- Front matter: `title`, `format: gfm`, `jupyter`, `execute` defaults, and
+  `from: markdown-smart`. Set that last one: without it Quarto curls quotes and
+  turns `...` and `--` into typographic characters (URLs included), and miniqmd
+  warns wherever that would change the text.
 - ```` ```{python} ```` chunks, run in one namespace, in the document's folder.
 - Chunk options (`#|` lines, or under `execute`): `echo`, `eval`, `output`
   (`true`, `false`, `asis`), `include`, and `tags: [parameters]`.
