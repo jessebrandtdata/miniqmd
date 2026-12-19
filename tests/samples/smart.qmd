@@ -1,0 +1,13 @@
+---
+format: gfm
+jupyter: python3
+from: markdown-smart
+---
+
+"Quoted" and it's kept as written... -- and --- too, even in https://x.org/a...b.
+
+```{python}
+#| echo: false
+#| output: asis
+print('An "asis" line with ... in it.')
+```

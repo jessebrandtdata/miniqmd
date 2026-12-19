@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Callable
 
 UNSUPPORTED = "{file}:{line}: {feature} is not supported; use quarto render for full features"
-FRONT_MATTER_KEYS = {"title", "format", "jupyter", "execute"}
+FRONT_MATTER_KEYS = {"title", "format", "jupyter", "execute", "from"}
 CHUNK_OPTIONS = {"echo", "eval", "output", "include", "tags"}
 FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})\s*(.*?)\s*$")
 CHUNK_INFO_RE = re.compile(r"^\{([A-Za-z0-9_]+)(?:[\s,][^}]*)?\}$")
@@ -171,6 +171,8 @@ def _parse_front_matter(lines: list, file: str, warnings: list) -> dict:
         meta[key] = parse_scalar(value)
         if key == "format" and meta[key] != "gfm":
             warnings.append(UNSUPPORTED.format(file=file, line=number, feature=f"format {meta[key]}"))
+        if key == "from" and meta[key] != "markdown-smart":
+            warnings.append(UNSUPPORTED.format(file=file, line=number, feature=f"from {meta[key]}"))
     return meta
 
 
@@ -262,6 +264,35 @@ def parse_document(text: str, name: str) -> Document:
         i = end + 1
     flush()
     return Document(meta, blocks, warnings)
+
+
+SMART_RE = re.compile(r"[\"']|\.\.\.|--")
+TABLE_RULE_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
+THEMATIC_BREAK_RE = re.compile(r"^ {0,3}([-*_])(\s*\1){2,}\s*$")
+SMART_FEATURE = "smart punctuation (add from: markdown-smart to keep text as written)"
+
+
+def _has_smart_punctuation(markdown: str) -> bool:
+    """Whether Quarto's default reader would turn any of this text into typographic punctuation.
+
+    Code blocks, code spans and HTML tags are left alone by that reader, so they are skipped.
+    """
+    fence = None
+    for line in markdown.splitlines():
+        match = FENCE_RE.match(line)
+        if fence:
+            if match and match.group(2)[0] == fence[0] and len(match.group(2)) >= len(fence) and not match.group(3):
+                fence = None
+            continue
+        if match:
+            fence = match.group(2)
+            continue
+        if line.startswith("    ") or TABLE_RULE_RE.match(line) or THEMATIC_BREAK_RE.match(line):
+            continue
+        bare = re.sub(r"<[^>]*>", "", CODE_SPAN_RE.sub("", line))
+        if SMART_RE.search(bare):
+            return True
+    return False
 
 
 DEFAULT_OPTIONS = {"echo": True, "eval": True, "output": True, "include": True}
@@ -393,6 +424,10 @@ def render(path, params: dict | None = None, strict: bool = False, warn: Callabl
 
     parts = [piece.strip("\n") for piece in pieces]
     result = "\n\n".join(part for part in parts if part.strip()) + "\n"
+    if doc.meta.get("from") != "markdown-smart" and _has_smart_punctuation(result):
+        message = UNSUPPORTED.format(file=file, line=1, feature=SMART_FEATURE)
+        doc.warnings.append(message)
+        warn(message)
     if strict and doc.warnings:
         raise StrictError(list(doc.warnings))
     return result

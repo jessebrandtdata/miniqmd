@@ -81,3 +81,13 @@ def test_unclosed_chunk_is_an_error():
 def test_crlf_parses_like_lf():
     lf = "---\ntitle: T\n---\nHi\n```{python}\nprint(1)\n```\n"
     assert parse_document(lf.replace("\n", "\r\n"), "d.qmd") == parse_document(lf, "d.qmd")
+
+
+def test_from_markdown_smart_is_supported():
+    doc = parse_document("---\nfrom: markdown-smart\n---\nx\n", "d.qmd")
+    assert doc.meta == {"from": "markdown-smart"} and doc.warnings == []
+
+
+def test_other_from_value_warns():
+    doc = parse_document("---\nfrom: commonmark\n---\nx\n", "d.qmd")
+    assert doc.warnings == ["d.qmd:2: from commonmark is not supported; use quarto render for full features"]

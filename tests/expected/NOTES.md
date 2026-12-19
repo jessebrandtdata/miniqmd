@@ -21,3 +21,7 @@ Read off the files in this folder. miniqmd implements against these lines.
   mangled. miniqmd warns on it instead of matching.
 - Prose is rewrapped at 72 columns and pipe tables are re-padded. Content is unchanged; the comparison
   treats a soft line break as a space.
+- Without `from: markdown-smart`, Quarto's reader applies smart punctuation: straight quotes become
+  curly, `...` becomes `…`, `--` and `---` become dashes, in prose and in `asis` output, URLs
+  included (a `main...branch` compare link breaks). With `from: markdown-smart` the text stays as
+  written, which is what miniqmd emits; without it miniqmd warns when such text is present.
