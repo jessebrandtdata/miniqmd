@@ -19,7 +19,7 @@ supported; use quarto render for full features`), never a silent difference.
 
 ## Tests
 
-`./check` runs everything (`uv run --group dev pytest`).
+`./check` runs everything: with uv through the dev group, without it (the exo-watch check box) through the system `python3 -m pytest`, where the live Quarto comparison skips.
 
 - `tests/samples/*.qmd` with `tests/expected/*.md`: Quarto's own output for each
   sample, committed, with the Quarto version in `tests/expected/QUARTO_VERSION`.
