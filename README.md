@@ -28,6 +28,19 @@ and the advice to use `quarto render`.
 - Inline expressions: `` `{python} expr` ``.
 - ```` ```{{python}} ```` shows a chunk without running it, as in Quarto.
 
+- Markdown that GitHub's reader and pandoc's read the same way. miniqmd warns on
+  the common places they differ: a list or heading right after a paragraph line
+  with no blank line, `~sub~` and `^super^`, `[@citations]`, and `[spans]{.x}`.
+- Values shown the way Jupyter shows them. miniqmd warns on what IPython prints
+  differently from `repr()` (sets, containers longer than 79 characters), on rich
+  display (`_repr_html_` and friends), on inline values whose text Quarto escapes,
+  and on output to stderr.
+
+One accepted difference: Quarto splits a raw HTML line such as
+`<details><summary>Title</summary>` into separate blocks, so the summary text sits
+on its own line under the fold-out arrow. The text is the same; miniqmd doesn't
+warn on it.
+
 Not supported: a ```` ```{python} ```` chunk inside another code fence (Quarto runs it;
 use the double-brace form to show one), other engines, other formats, figures, cross-references,
 callouts and other fenced divs, shortcodes, rich display, caching.

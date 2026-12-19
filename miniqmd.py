@@ -1,11 +1,27 @@
 # miniqmd: render a subset of Quarto .qmd to markdown, with no Jupyter.
 # https://github.com/jessebrandtdata/miniqmd
 #
-# MIT License. Copyright (c) 2026 miniqmd contributors.
-# Permission is hereby granted, free of charge, to any person obtaining a copy of
-# this software, to deal in it without restriction, subject to including this
-# notice. The full license text is in LICENSE in the source repo. THE SOFTWARE IS
-# PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+# MIT License
+#
+# Copyright (c) 2026 miniqmd contributors
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
 """Render a subset of Quarto .qmd documents to markdown, with no Jupyter.
 
 Anything miniqmd renders without a warning renders to the same content under
@@ -23,6 +39,7 @@ import os
 import re
 import sys
 import traceback
+import warnings as pywarnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -34,6 +51,7 @@ FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})\s*(.*?)\s*$")
 CHUNK_INFO_RE = re.compile(r"^\{([A-Za-z0-9_]+)(?:[\s,][^}]*)?\}$")
 ESCAPED_INFO_RE = re.compile(r"^\{\{([A-Za-z0-9_]+)(?:[\s,][^}]*)?\}\}$")
 OPTION_RE = re.compile(r"^#\|\s*([\w-]+)\s*:\s*(.*?)\s*$")
+LIST_ITEM_RE = re.compile(r"^#\|\s+-\s+(.*?)\s*$")
 CODE_SPAN_RE = re.compile(r"(`+).+?\1")
 QUARTO_SYNTAX = (
     (re.compile(r"\{\{<"), "shortcode"),
@@ -80,11 +98,35 @@ class Document:
     warnings: list = field(default_factory=list)
 
 
+INT_RE = re.compile(r"^[-+]?[0-9]+$")
+FLOAT_RE = re.compile(r"^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$")
+INF_RE = re.compile(r"^([-+]?)\.(inf|Inf|INF)$")
+DOUBLE_ESCAPES = {"n": "\n", "t": "\t", '"': '"', "\\": "\\", "/": "/"}
+
+
+def _strip_comment(text: str) -> str:
+    """Drop a YAML comment: a # at the start or after whitespace, outside quotes."""
+    quote = None
+    for index, char in enumerate(text):
+        if quote:
+            if char == "\\" and quote == '"':
+                continue
+            if char == quote:
+                quote = None
+        elif char in "'\"" and (index == 0 or text[:index].strip() == ""):
+            quote = char
+        elif char == "#" and (index == 0 or text[index - 1].isspace()):
+            return text[:index]
+    return text
+
+
 def parse_scalar(text: str):
     """Read a YAML scalar the way Quarto reads -P values and simple front matter."""
-    text = text.strip()
-    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
-        return text[1:-1]
+    text = _strip_comment(text).strip()
+    if len(text) >= 2 and text[0] == text[-1] == "'":
+        return text[1:-1].replace("''", "'")
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        return re.sub(r"\\(.)", lambda m: DOUBLE_ESCAPES.get(m.group(1), "\\" + m.group(1)), text[1:-1])
     if text in ("true", "True", "TRUE"):
         return True
     if text in ("false", "False", "FALSE"):
@@ -93,11 +135,15 @@ def parse_scalar(text: str):
         return None
     if text.startswith("[") and text.endswith("]"):
         return [parse_scalar(item) for item in text[1:-1].split(",") if item.strip()]
-    for kind in (int, float):
-        try:
-            return kind(text)
-        except ValueError:
-            pass
+    if INT_RE.match(text):
+        return int(text)
+    if FLOAT_RE.match(text):
+        return float(text)
+    infinity = INF_RE.match(text)
+    if infinity:
+        return float(infinity.group(1) + "inf")
+    if text in (".nan", ".NaN", ".NAN"):
+        return float("nan")
     return text
 
 
@@ -228,11 +274,24 @@ def parse_document(text: str, name: str) -> Document:
             else:
                 flush()
                 options, where, k = {}, [], 0
-                while k < len(body) and OPTION_RE.match(body[k]):
-                    key, value = OPTION_RE.match(body[k]).groups()
-                    options[key] = parse_scalar(value)
+                while k < len(body) and body[k].startswith("#|"):
+                    match = OPTION_RE.match(body[k])
+                    if not match:
+                        feature = "this chunk option line"
+                        warnings.append(UNSUPPORTED.format(file=name, line=i + 2 + k, feature=feature))
+                        k += 1
+                        continue
+                    key, value = match.groups()
                     where.append((key, i + 2 + k))
                     k += 1
+                    if _strip_comment(value).strip() == "":
+                        items = []
+                        while k < len(body) and LIST_ITEM_RE.match(body[k]):
+                            items.append(parse_scalar(LIST_ITEM_RE.match(body[k]).group(1)))
+                            k += 1
+                        options[key] = items or None
+                    else:
+                        options[key] = parse_scalar(value)
                 _check_options(options, where, name, warnings)
                 options = {key: value for key, value in options.items() if key in CHUNK_OPTIONS}
                 code = "".join(row + "\n" for row in body[k:])
@@ -327,20 +386,91 @@ def _fenced(text: str, info: str = "") -> str:
     return f"{fence}{' ' + info if info else ''}\n{body}{fence}"
 
 
+def _ends_with_semicolon(code: str, node: ast.AST) -> bool:
+    """Whether the source after node starts with `;`, which Jupyter takes as "show no value"."""
+    lines = code.splitlines()
+    rest = lines[node.end_lineno - 1][node.end_col_offset :] + "\n" + "\n".join(lines[node.end_lineno :])
+    rest = "\n".join(line.split("#", 1)[0] for line in rest.splitlines())
+    return rest.strip().startswith(";")
+
+
 def _run(code: str, namespace: dict, filename: str) -> tuple:
-    """Run code as a Jupyter cell: (printed text, value of a trailing expression or None)."""
+    """Run code as a Jupyter cell: (printed text, stderr text, value of a trailing expression or None)."""
     tree = ast.parse(code, filename)
     tail = None
-    if tree.body and isinstance(tree.body[-1], ast.Expr):
+    if tree.body and isinstance(tree.body[-1], ast.Expr) and not _ends_with_semicolon(code, tree.body[-1]):
         tail = ast.Expression(tree.body.pop().value)
-    buffer = io.StringIO()
-    with contextlib.redirect_stdout(buffer):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), pywarnings.catch_warnings():
+        # Jupyter prints warnings to the cell's stderr; do the same whoever else is listening.
+        pywarnings.showwarning = lambda message, category, filename, lineno, file=None, line=None: err.write(
+            pywarnings.formatwarning(message, category, filename, lineno, line)
+        )
         exec(compile(tree, filename, "exec"), namespace)
         value = eval(compile(tail, filename, "eval"), namespace) if tail else None
-    return buffer.getvalue(), value
+    return out.getvalue(), err.getvalue(), value
 
 
-def _inline(text: str, first_line: int, namespace: dict, file: str) -> str:
+RICH_METHODS = (
+    "_repr_html_", "_repr_markdown_", "_repr_latex_", "_repr_png_", "_repr_jpeg_", "_repr_svg_",
+    "_repr_json_", "_repr_mimebundle_", "_ipython_display_",
+)
+PRETTY_WIDTH = 79
+
+
+def _display_problem(value) -> str | None:
+    """Why Jupyter would show value differently from repr(), or None."""
+    if any(hasattr(type(value), name) for name in RICH_METHODS):
+        return "rich display (a value with _repr_*_ methods)"
+    if isinstance(value, (set, frozenset)) and len(value) > 1:
+        return "a value IPython prints differently (print it instead)"
+    if isinstance(value, (list, tuple, dict, set, frozenset)) and len(repr(value)) > PRETTY_WIDTH:
+        return "a value IPython prints differently (print it instead)"
+    return None
+
+
+SUBSUP_RE = re.compile(r"(?<![~\\])~[^~\s]+~(?!~)|(?<!\\)\^[^\^\s]+\^")
+CITATION_RE = re.compile(r"\[[^\]\n]*(?<![\w.@])@[A-Za-z_]")
+SPAN_RE = re.compile(r"\]\{")
+LIST_OR_HEADING_RE = re.compile(r"^ {0,3}([-*+]|[0-9]{1,9}[.)])\s+\S|^ {0,3}#{1,6}(\s|$)")
+BLOCK_START_RE = re.compile(r"^\s|^([-*+]|[0-9]{1,9}[.)])\s|^#|^[|>]|^<")
+LIST_AFTER_PARAGRAPH = "a list or heading right after a paragraph line (add a blank line)"
+
+
+def _pandoc_differences(markdown: str) -> list:
+    """(line offset, feature) for markdown that pandoc's reader takes differently from GFM."""
+    found, fence, previous = [], None, ""
+    for offset, line in enumerate(markdown.splitlines()):
+        match = FENCE_RE.match(line)
+        if fence:
+            if match and match.group(2)[0] == fence[0] and len(match.group(2)) >= len(fence) and not match.group(3):
+                fence = None
+            previous = ""
+            continue
+        if match:
+            fence, previous = match.group(2), ""
+            continue
+        if line.startswith("    ") and not previous.strip():
+            continue
+        if (
+            LIST_OR_HEADING_RE.match(line)
+            and previous.strip()
+            and not BLOCK_START_RE.match(previous)
+            and not TABLE_RULE_RE.match(previous)
+        ):
+            found.append((offset, LIST_AFTER_PARAGRAPH))
+        bare = re.sub(r"<[^>]*>", "", CODE_SPAN_RE.sub("", line))
+        if SUBSUP_RE.search(bare):
+            found.append((offset, "pandoc subscript or superscript"))
+        if CITATION_RE.search(bare):
+            found.append((offset, "citation"))
+        if SPAN_RE.search(bare):
+            found.append((offset, "bracketed span"))
+        previous = line
+    return found
+
+
+def _inline(text: str, first_line: int, namespace: dict, file: str, notes: list) -> str:
     """Replace `{python} expr` in markdown text, outside code fences, with str(value)."""
     out, fence = [], None
     for offset, line in enumerate(text.splitlines(keepends=True)):
@@ -357,9 +487,14 @@ def _inline(text: str, first_line: int, namespace: dict, file: str) -> str:
 
         def evaluate(found, number=first_line + offset):
             try:
-                return str(eval(found.group(1), namespace))
-            except Exception as error:
+                value = eval(found.group(1), namespace)
+            except (Exception, SystemExit) as error:
                 raise RenderError(f"{file}:{number}: inline expression {found.group(1)!r} raised {error!r}", number)
+            shown = repr(value)[1:-1] if isinstance(value, str) else repr(value)
+            if shown != str(value):
+                feature = "an inline value Quarto shows differently (escape characters or a repr)"
+                notes.append(UNSUPPORTED.format(file=file, line=number, feature=feature))
+            return str(value)
 
         out.append(INLINE_RE.sub(evaluate, line))
     return "".join(out)
@@ -378,7 +513,19 @@ def render(path, params: dict | None = None, strict: bool = False, warn: Callabl
     if params and not has_parameters:
         raise ParameterError("parameters given but the document has no chunk tagged parameters")
 
+    def note(line, feature):
+        message = UNSUPPORTED.format(file=file, line=line, feature=feature)
+        doc.warnings.append(message)
+        warn(message)
+
+    def check_markdown(text, line_of):
+        for offset, feature in _pandoc_differences(text):
+            note(line_of(offset), feature)
+
     pieces = []
+    title = doc.meta.get("title")
+    if title is not None and doc.meta.get("from") == "markdown-smart" and _has_smart_punctuation(str(title)):
+        note(1, SMART_FEATURE)
     if doc.meta.get("title") is not None:
         pieces.append(f"# {doc.meta['title']}")
     namespace = {"__name__": "__main__"}
@@ -389,7 +536,13 @@ def render(path, params: dict | None = None, strict: bool = False, warn: Callabl
         sys.path.insert(0, folder)
         for block in doc.blocks:
             if isinstance(block, Markdown):
-                pieces.append(_inline(block.text, block.line, namespace, file))
+                inline_notes = []
+                text = _inline(block.text, block.line, namespace, file, inline_notes)
+                for message in inline_notes:
+                    doc.warnings.append(message)
+                    warn(message)
+                check_markdown(text, lambda offset, start=block.line: start + offset)
+                pieces.append(text)
                 continue
             options = {**defaults, **block.options}
             shown = []
@@ -397,15 +550,23 @@ def render(path, params: dict | None = None, strict: bool = False, warn: Callabl
                 shown.append(_fenced(block.code, "python"))
             if options["eval"]:
                 try:
-                    printed, value = _run(block.code, namespace, f"<chunk at {file}:{block.line}>")
-                except Exception:
+                    printed, errors, value = _run(block.code, namespace, f"<chunk at {file}:{block.line}>")
+                except (Exception, SystemExit):
                     raise RenderError(
                         f"{file}:{block.line}: chunk raised an error\n{traceback.format_exc()}", block.line
                     ) from None
                 if "parameters" in (block.options.get("tags") or []) and params:
                     namespace.update(params)
+                if options["output"] and options["include"]:
+                    if errors:
+                        note(block.line, "output to stderr (warnings, logging)")
+                    problem = _display_problem(value) if value is not None else None
+                    if problem:
+                        note(block.line, problem)
                 if options["output"] == "asis":
                     if printed.strip():
+                        if options["include"]:
+                            check_markdown(printed, lambda offset, start=block.line: start)
                         shown.append(printed)
                     if value is not None:
                         shown.append(_fenced(repr(value)))
@@ -456,6 +617,10 @@ def main(argv: list | None = None) -> int:
     if not source.is_file():
         print(f"miniqmd: no such file: {source}", file=sys.stderr)
         return 2
+    target = None if args.output == "-" else Path(args.output) if args.output else source.with_suffix(".md")
+    if target is not None and target.resolve() == source.resolve():
+        print(f"miniqmd: refusing to overwrite the input {source}; pass -o", file=sys.stderr)
+        return 2
     try:
         markdown = render(source, params=params or None, strict=args.strict)
     except ParameterError as error:
@@ -467,10 +632,15 @@ def main(argv: list | None = None) -> int:
     except StrictError as error:
         print(f"miniqmd: {error}", file=sys.stderr)
         return 1
-    if args.output == "-":
-        sys.stdout.write(markdown)
+    if target is None:
+        stream = getattr(sys.stdout, "buffer", None)
+        if stream is None:
+            sys.stdout.write(markdown)
+        else:
+            sys.stdout.flush()
+            stream.write(markdown.encode("utf-8"))
+            stream.flush()
     else:
-        target = Path(args.output) if args.output else source.with_suffix(".md")
         target.write_text(markdown, encoding="utf-8")
     return 0
 

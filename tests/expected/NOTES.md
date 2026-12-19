@@ -25,3 +25,11 @@ Read off the files in this folder. miniqmd implements against these lines.
   curly, `...` becomes `…`, `--` and `---` become dashes, in prose and in `asis` output, URLs
   included (a `main...branch` compare link breaks). With `from: markdown-smart` the text stays as
   written, which is what miniqmd emits; without it miniqmd warns when such text is present.
+- A raw HTML line like `<details><summary>Title</summary>` is split by Quarto into `<details>`,
+  `<summary>`, a paragraph with the title, and `</summary>`: layout only, accepted by the
+  maintainer for the mango-tree study, and not warned on.
+- Found by the final review and now warned on (Quarto 1.11.9 verified): pandoc-only markdown
+  (lists or headings without a blank line before them, sub/superscript, citations, spans),
+  IPython's pretty printing (sets sorted, containers past 79 columns wrapped), rich display,
+  stderr and Python warnings (shown as an output block), inline strings Quarto shows as an
+  escaped repr. A trailing `;` suppresses the value, as in Jupyter.
