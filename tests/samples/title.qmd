@@ -1,0 +1,7 @@
+---
+title: Study
+format: gfm
+jupyter: python3
+---
+
+Prose under the title.

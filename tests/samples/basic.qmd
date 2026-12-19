@@ -1,0 +1,22 @@
+---
+format: gfm
+jupyter: python3
+---
+
+Some prose with a café – and more.
+
+```{python}
+print("first line")
+print("second line, naïve")
+```
+
+```{python}
+1 + 1
+```
+
+```{python}
+print("printed")
+"trailing"
+```
+
+Closing prose.

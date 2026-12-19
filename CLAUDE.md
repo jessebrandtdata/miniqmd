@@ -15,7 +15,7 @@ supported; use quarto render for full features`), never a silent difference.
 ## Dependencies
 
 - Runtime: none. Stdlib only, Python >= 3.10. Keep it one file.
-- Dev: pytest, jupyter (for the live Quarto comparison tests), via uv.
+- Dev: pytest, jupyter and papermill (Quarto needs both for the live comparison tests and `-P`), via uv.
 
 ## Tests
 
