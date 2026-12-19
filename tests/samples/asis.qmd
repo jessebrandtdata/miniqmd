@@ -1,0 +1,26 @@
+---
+format: gfm
+jupyter: python3
+execute:
+  echo: false
+---
+
+A table follows.
+
+```{python}
+#| output: asis
+print("| Name | Count |")
+print("| --- | ---: |")
+for name, count in [("a", 1), ("b", 22)]:
+    print(f"| {name} | {count} |")
+```
+
+Text between.
+
+```{python}
+#| output: asis
+print("- **bold** item")
+"a trailing string"
+```
+
+The end.

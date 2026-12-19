@@ -1,0 +1,13 @@
+---
+format: gfm
+jupyter: python3
+---
+
+```{python}
+#| echo: false
+name = "widget"
+size = 1234.5678
+```
+
+A string `{python} "plain"`, an int `{python} 40 + 2`, a float `{python} 0.5`, and a
+name: `{python} name` of size `{python} f"{size:,.1f}"`.

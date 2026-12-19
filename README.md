@@ -23,8 +23,10 @@ and the advice to use `quarto render`.
 - Parameters as in Quarto's Jupyter engine: a chunk tagged `parameters` holds
   defaults; `-P key:value` overrides them.
 - Inline expressions: `` `{python} expr` ``.
+- ```` ```{{python}} ```` shows a chunk without running it, as in Quarto.
 
-Not supported: other engines, other formats, figures, cross-references,
+Not supported: a ```` ```{python} ```` chunk inside another code fence (Quarto runs it;
+use the double-brace form to show one), other engines, other formats, figures, cross-references,
 callouts and other fenced divs, shortcodes, rich display, caching.
 
 ## Using it in another repo

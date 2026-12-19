@@ -14,3 +14,431 @@ use quarto render for full features.
 
     python miniqmd.py render DOC.qmd [-o OUT.md | -o -] [-P key:value ...] [--strict]
 """
+
+
+import ast
+import contextlib
+import io
+import os
+import re
+import sys
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+UNSUPPORTED = "{file}:{line}: {feature} is not supported; use quarto render for full features"
+FRONT_MATTER_KEYS = {"title", "format", "jupyter", "execute"}
+CHUNK_OPTIONS = {"echo", "eval", "output", "include", "tags"}
+FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})\s*(.*?)\s*$")
+CHUNK_INFO_RE = re.compile(r"^\{([A-Za-z0-9_]+)(?:[\s,][^}]*)?\}$")
+ESCAPED_INFO_RE = re.compile(r"^\{\{([A-Za-z0-9_]+)(?:[\s,][^}]*)?\}\}$")
+OPTION_RE = re.compile(r"^#\|\s*([\w-]+)\s*:\s*(.*?)\s*$")
+CODE_SPAN_RE = re.compile(r"(`+).+?\1")
+QUARTO_SYNTAX = (
+    (re.compile(r"\{\{<"), "shortcode"),
+    (re.compile(r"\{#(?:fig|tbl|sec|eq|lst)-"), "cross-reference label"),
+    (re.compile(r"(?<![\w.@])@(?:fig|tbl|sec|eq|lst)-"), "cross-reference"),
+    (re.compile(r"^ {0,3}:{3,}\s*[^\s:]"), "fenced div"),
+)
+
+
+def _scan_syntax(line: str, number: int, file: str, warnings: list) -> None:
+    """Warn on Quarto markdown syntax miniqmd passes through but Quarto would transform."""
+    bare = CODE_SPAN_RE.sub("", line)
+    for pattern, feature in QUARTO_SYNTAX:
+        if pattern.search(bare):
+            warnings.append(UNSUPPORTED.format(file=file, line=number, feature=feature))
+
+
+class RenderError(Exception):
+    """A document that cannot be rendered. `line` is 1-based, or 0 for the whole document."""
+
+    def __init__(self, message: str, line: int = 0):
+        super().__init__(message)
+        self.line = line
+
+
+@dataclass
+class Markdown:
+    text: str
+    line: int
+
+
+@dataclass
+class Chunk:
+    engine: str
+    options: dict
+    code: str
+    line: int
+
+
+@dataclass
+class Document:
+    meta: dict
+    blocks: list
+    warnings: list = field(default_factory=list)
+
+
+def parse_scalar(text: str):
+    """Read a YAML scalar the way Quarto reads -P values and simple front matter."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in "'\"":
+        return text[1:-1]
+    if text in ("true", "True", "TRUE"):
+        return True
+    if text in ("false", "False", "FALSE"):
+        return False
+    if text in ("null", "Null", "NULL", "~", ""):
+        return None
+    if text.startswith("[") and text.endswith("]"):
+        return [parse_scalar(item) for item in text[1:-1].split(",") if item.strip()]
+    for kind in (int, float):
+        try:
+            return kind(text)
+        except ValueError:
+            pass
+    return text
+
+
+def _parse_mapping(text: str) -> dict | None:
+    """`{a: 1, b: x}` flow mapping, one level deep; None if it isn't one."""
+    text = text.strip()
+    if not (text.startswith("{") and text.endswith("}")):
+        return None
+    mapping = {}
+    for item in text[1:-1].split(","):
+        if not item.strip():
+            continue
+        key, sep, value = item.partition(":")
+        if not sep:
+            return None
+        mapping[key.strip()] = parse_scalar(value)
+    return mapping
+
+
+def _check_options(options: dict, where: list, file: str, warnings: list) -> None:
+    for key, line in where:
+        if key not in CHUNK_OPTIONS:
+            warnings.append(UNSUPPORTED.format(file=file, line=line, feature=f"chunk option {key}"))
+
+
+def _parse_front_matter(lines: list, file: str, warnings: list) -> dict:
+    """lines are (number, text) pairs between the --- markers."""
+    meta, i = {}, 0
+    while i < len(lines):
+        number, text = lines[i]
+        i += 1
+        if not text.strip() or text.lstrip().startswith("#"):
+            continue
+        match = re.match(r"^([\w-]+)\s*:\s*(.*?)\s*$", text)
+        if not match or text[0].isspace():
+            warnings.append(UNSUPPORTED.format(file=file, line=number, feature="this front matter line"))
+            continue
+        key, value = match.groups()
+        if key not in FRONT_MATTER_KEYS:
+            warnings.append(UNSUPPORTED.format(file=file, line=number, feature=f"front matter key {key}"))
+            while i < len(lines) and lines[i][1][:1].isspace():
+                i += 1
+            continue
+        if key == "execute":
+            nested = _parse_mapping(value) if value else {}
+            where = []
+            if nested is None:
+                warnings.append(UNSUPPORTED.format(file=file, line=number, feature="this execute value"))
+                nested = {}
+            else:
+                where = [(k, number) for k in nested]
+            while i < len(lines) and lines[i][1][:1].isspace():
+                sub_number, sub = lines[i]
+                i += 1
+                if not sub.strip():
+                    continue
+                sub_match = re.match(r"^\s+([\w-]+)\s*:\s*(.*?)\s*$", sub)
+                if not sub_match:
+                    warnings.append(UNSUPPORTED.format(file=file, line=sub_number, feature="this execute value"))
+                    continue
+                nested[sub_match.group(1)] = parse_scalar(sub_match.group(2))
+                where.append((sub_match.group(1), sub_number))
+            _check_options(nested, where, file, warnings)
+            meta["execute"] = {k: v for k, v in nested.items() if k in CHUNK_OPTIONS}
+            continue
+        if i < len(lines) and lines[i][1][:1].isspace() and lines[i][1].strip():
+            warnings.append(UNSUPPORTED.format(file=file, line=lines[i][0], feature=f"a nested value for {key}"))
+            while i < len(lines) and lines[i][1][:1].isspace():
+                i += 1
+            continue
+        meta[key] = parse_scalar(value)
+        if key == "format" and meta[key] != "gfm":
+            warnings.append(UNSUPPORTED.format(file=file, line=number, feature=f"format {meta[key]}"))
+    return meta
+
+
+def _closes(line: str, char: str, length: int) -> bool:
+    match = FENCE_RE.match(line)
+    return bool(match) and match.group(2)[0] == char and len(match.group(2)) >= length and not match.group(3)
+
+
+def parse_document(text: str, name: str) -> Document:
+    """Split a .qmd into front matter, markdown and Python chunks."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    warnings, blocks, meta = [], [], {}
+    i = 0
+    if lines and lines[0].strip() == "---":
+        end = next((j for j in range(1, len(lines)) if lines[j].strip() in ("---", "...")), None)
+        if end is not None:
+            meta = _parse_front_matter([(j + 1, lines[j]) for j in range(1, end)], name, warnings)
+            i = end + 1
+
+    pending, pending_line = [], i + 1
+
+    def flush():
+        nonlocal pending
+        if pending:
+            blocks.append(Markdown("".join(pending), pending_line))
+            pending = []
+
+    while i < len(lines):
+        line = lines[i]
+        match = FENCE_RE.match(line)
+        if not match:
+            if not pending:
+                pending_line = i + 1
+            _scan_syntax(line, i + 1, name, warnings)
+            pending.append(line + "\n")
+            i += 1
+            continue
+        indent, fence, info = match.groups()
+        char, length = fence[0], len(fence)
+        end = next((j for j in range(i + 1, len(lines)) if _closes(lines[j], char, length)), None)
+        chunk_info = CHUNK_INFO_RE.match(info)
+        escaped = ESCAPED_INFO_RE.match(info)
+        if chunk_info and char == "`":
+            if end is None:
+                raise RenderError(f"{name}:{i + 1}: code chunk is never closed", i + 1)
+            engine = chunk_info.group(1)
+            body = lines[i + 1 : end]
+            if engine != "python":
+                warnings.append(UNSUPPORTED.format(file=name, line=i + 1, feature=f"the {engine} engine"))
+            else:
+                flush()
+                options, where, k = {}, [], 0
+                while k < len(body) and OPTION_RE.match(body[k]):
+                    key, value = OPTION_RE.match(body[k]).groups()
+                    options[key] = parse_scalar(value)
+                    where.append((key, i + 2 + k))
+                    k += 1
+                _check_options(options, where, name, warnings)
+                options = {key: value for key, value in options.items() if key in CHUNK_OPTIONS}
+                code = "".join(row + "\n" for row in body[k:])
+                blocks.append(Chunk(engine, options, code, i + 1))
+            i = end + 1
+            pending_line = i + 1
+            continue
+        if end is None:
+            end = len(lines) - 1
+        body = lines[i + 1 : end]
+        if not pending:
+            pending_line = i + 1
+        if escaped and char == "`":
+            inner = [f"```{{{escaped.group(1)}}}", *body, "```"]
+            longest = max((len(run) for row in inner for run in re.findall(r"`+", row)), default=0)
+            outer = "`" * max(3, longest + 1)
+            pending.append(f"{outer}markdown\n" + "".join(row + "\n" for row in inner) + f"{outer}\n")
+        else:
+            for k, row in enumerate(body):
+                inner_match = FENCE_RE.match(row)
+                if inner_match and CHUNK_INFO_RE.match(inner_match.group(3)):
+                    engine = CHUNK_INFO_RE.match(inner_match.group(3)).group(1)
+                    warnings.append(
+                        UNSUPPORTED.format(
+                            file=name, line=i + 2 + k, feature=f"a {engine} chunk inside another code fence"
+                        )
+                    )
+            pending.append("".join(row + "\n" for row in lines[i : end + 1]))
+        i = end + 1
+    flush()
+    return Document(meta, blocks, warnings)
+
+
+DEFAULT_OPTIONS = {"echo": True, "eval": True, "output": True, "include": True}
+INLINE_RE = re.compile(r"`\{python\}\s+([^`]+?)`")
+
+
+class ParameterError(RenderError):
+    """-P values the document cannot take."""
+
+
+class StrictError(Exception):
+    """Raised by render(strict=True) after a render that issued warnings."""
+
+    def __init__(self, warnings: list):
+        super().__init__(f"{len(warnings)} warning(s) under --strict")
+        self.warnings = warnings
+
+
+def parse_param(text: str) -> tuple:
+    """`key:value` as quarto render -P takes it; the value is read as a YAML scalar."""
+    key, sep, value = text.partition(":")
+    if not sep or not key.strip():
+        raise ValueError(f"parameter {text!r} is not key:value")
+    return key.strip(), parse_scalar(value)
+
+
+def _fenced(text: str, info: str = "") -> str:
+    """A code block for text, with a fence longer than any backtick run inside it."""
+    longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    body = text if text.endswith("\n") else text + "\n"
+    return f"{fence}{' ' + info if info else ''}\n{body}{fence}"
+
+
+def _run(code: str, namespace: dict, filename: str) -> tuple:
+    """Run code as a Jupyter cell: (printed text, value of a trailing expression or None)."""
+    tree = ast.parse(code, filename)
+    tail = None
+    if tree.body and isinstance(tree.body[-1], ast.Expr):
+        tail = ast.Expression(tree.body.pop().value)
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        exec(compile(tree, filename, "exec"), namespace)
+        value = eval(compile(tail, filename, "eval"), namespace) if tail else None
+    return buffer.getvalue(), value
+
+
+def _inline(text: str, first_line: int, namespace: dict, file: str) -> str:
+    """Replace `{python} expr` in markdown text, outside code fences, with str(value)."""
+    out, fence = [], None
+    for offset, line in enumerate(text.splitlines(keepends=True)):
+        match = FENCE_RE.match(line.rstrip("\n"))
+        if fence:
+            if match and match.group(2)[0] == fence[0] and len(match.group(2)) >= len(fence) and not match.group(3):
+                fence = None
+            out.append(line)
+            continue
+        if match:
+            fence = match.group(2)
+            out.append(line)
+            continue
+
+        def evaluate(found, number=first_line + offset):
+            try:
+                return str(eval(found.group(1), namespace))
+            except Exception as error:
+                raise RenderError(f"{file}:{number}: inline expression {found.group(1)!r} raised {error!r}", number)
+
+        out.append(INLINE_RE.sub(evaluate, line))
+    return "".join(out)
+
+
+def render(path, params: dict | None = None, strict: bool = False, warn: Callable | None = None) -> str:
+    """Render the .qmd at path to markdown and return it."""
+    path = Path(path)
+    file = str(path)
+    warn = warn or (lambda message: print(message, file=sys.stderr))
+    doc = parse_document(path.read_text(encoding="utf-8"), file)
+    for message in doc.warnings:
+        warn(message)
+    defaults = {**DEFAULT_OPTIONS, **doc.meta.get("execute", {})}
+    has_parameters = any(isinstance(b, Chunk) and "parameters" in (b.options.get("tags") or []) for b in doc.blocks)
+    if params and not has_parameters:
+        raise ParameterError("parameters given but the document has no chunk tagged parameters")
+
+    pieces = []
+    if doc.meta.get("title") is not None:
+        pieces.append(f"# {doc.meta['title']}")
+    namespace = {"__name__": "__main__"}
+    folder = str(path.resolve().parent)
+    saved_cwd, saved_path = os.getcwd(), list(sys.path)
+    try:
+        os.chdir(folder)
+        sys.path.insert(0, folder)
+        for block in doc.blocks:
+            if isinstance(block, Markdown):
+                pieces.append(_inline(block.text, block.line, namespace, file))
+                continue
+            options = {**defaults, **block.options}
+            shown = []
+            if options["echo"]:
+                shown.append(_fenced(block.code, "python"))
+            if options["eval"]:
+                try:
+                    printed, value = _run(block.code, namespace, f"<chunk at {file}:{block.line}>")
+                except Exception:
+                    raise RenderError(
+                        f"{file}:{block.line}: chunk raised an error\n{traceback.format_exc()}", block.line
+                    ) from None
+                if "parameters" in (block.options.get("tags") or []) and params:
+                    namespace.update(params)
+                if options["output"] == "asis":
+                    if printed.strip():
+                        shown.append(printed)
+                    if value is not None:
+                        shown.append(_fenced(repr(value)))
+                elif options["output"]:
+                    # Quarto writes printed text and a trailing value as two indented blocks with
+                    # only a blank line between, which markdown reads as one block.
+                    parts = [printed.rstrip("\n"), repr(value) if value is not None else ""]
+                    text = "\n\n".join(part for part in parts if part)
+                    if text:
+                        shown.append(_fenced(text))
+            if options["include"]:
+                pieces += shown
+    finally:
+        os.chdir(saved_cwd)
+        sys.path[:] = saved_path
+
+    parts = [piece.strip("\n") for piece in pieces]
+    result = "\n\n".join(part for part in parts if part.strip()) + "\n"
+    if strict and doc.warnings:
+        raise StrictError(list(doc.warnings))
+    return result
+
+
+def main(argv: list | None = None) -> int:
+    """Command line: python miniqmd.py render DOC.qmd [-o OUT.md | -o -] [-P key:value ...] [--strict]"""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="miniqmd", description="Render a subset of Quarto .qmd to markdown.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("render", help="render a .qmd to markdown")
+    command.add_argument("input", help="the .qmd document")
+    command.add_argument("-o", "--output", help="output file; - for stdout (default: the input with .md)")
+    command.add_argument("-P", dest="params", action="append", default=[], metavar="KEY:VALUE", help="a parameter")
+    command.add_argument("--strict", action="store_true", help="fail if anything is unsupported")
+    try:
+        args = parser.parse_args(argv)
+        params = dict(parse_param(item) for item in args.params)
+    except SystemExit as exit:
+        return 0 if exit.code == 0 else 2
+    except ValueError as error:
+        print(f"miniqmd: {error}", file=sys.stderr)
+        return 2
+    source = Path(args.input)
+    if not source.is_file():
+        print(f"miniqmd: no such file: {source}", file=sys.stderr)
+        return 2
+    try:
+        markdown = render(source, params=params or None, strict=args.strict)
+    except ParameterError as error:
+        print(f"miniqmd: {error}", file=sys.stderr)
+        return 2
+    except RenderError as error:
+        print(f"miniqmd: {error}", file=sys.stderr)
+        return 1
+    except StrictError as error:
+        print(f"miniqmd: {error}", file=sys.stderr)
+        return 1
+    if args.output == "-":
+        sys.stdout.write(markdown)
+    else:
+        target = Path(args.output) if args.output else source.with_suffix(".md")
+        target.write_text(markdown, encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

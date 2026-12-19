@@ -1,0 +1,13 @@
+---
+format: gfm
+jupyter: python3
+---
+
+```{python}
+#| tags: [parameters]
+#| echo: false
+ref = "main"
+count = 1
+```
+
+Ref is `{python} ref` and count is `{python} count`, doubled `{python} count * 2`.
