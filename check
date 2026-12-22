@@ -1,5 +1,13 @@
-#!/usr/bin/env bash
-# Repo check contract: exit 0 = green.
-set -euo pipefail
+#!/bin/sh
+# Merge gate: exit 0 = green. No network needed.
+# With uv, the dev group (pytest, jupyter, papermill) is used and the live Quarto
+# comparison runs where quarto is on PATH. Without uv (the exo-watch check box),
+# the system python3 runs the suite; the live comparison then skips by substrate
+# and the committed Quarto references are still checked.
+set -e
 cd "$(dirname "$0")"
-uv run --group dev pytest -q -rs
+if command -v uv >/dev/null 2>&1; then
+  exec uv run --group dev pytest -q -rs
+fi
+python3 -c 'import pytest' 2>/dev/null || { echo "check: pytest is not installed here"; exit 1; }
+exec python3 -m pytest -q -rs

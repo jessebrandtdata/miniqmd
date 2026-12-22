@@ -1,0 +1,35 @@
+---
+format: gfm
+jupyter: python3
+execute:
+  echo: false
+---
+
+Before.
+
+```{python}
+#| echo: true
+print("echo on")
+```
+
+```{python}
+#| eval: false
+print("not run")
+```
+
+```{python}
+#| include: false
+hidden = "ran"
+print("include false")
+```
+
+```{python}
+#| output: false
+print("output false")
+```
+
+```{python}
+quiet = 1
+```
+
+After, hidden is `{python} hidden`.
