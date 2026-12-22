@@ -299,6 +299,8 @@ def parse_document(text: str, name: str) -> Document:
             i = end + 1
             pending_line = i + 1
             continue
+        if end is None and escaped and char == "`":
+            raise RenderError(f"{name}:{i + 1}: code chunk is never closed", i + 1)
         if end is None:
             end = len(lines) - 1
         body = lines[i + 1 : end]
@@ -331,27 +333,64 @@ THEMATIC_BREAK_RE = re.compile(r"^ {0,3}([-*_])(\s*\1){2,}\s*$")
 SMART_FEATURE = "smart punctuation (add from: markdown-smart to keep text as written)"
 
 
-def _has_smart_punctuation(markdown: str) -> bool:
-    """Whether Quarto's default reader would turn any of this text into typographic punctuation.
+TAG_RE = re.compile(r"</?[A-Za-z][^<>]*>")
+LIST_ITEM_START_RE = re.compile(r"^ {0,3}([-*+]|[0-9]{1,9}[.)])(\s|$)")
 
-    Code blocks, code spans and HTML tags are left alone by that reader, so they are skipped.
+
+def _prose_lines(markdown: str):
+    """(offset, line, previous line) for each line outside fenced and indented code blocks.
+
+    An indented line opens a code block only after a blank line and outside a list; inside a
+    list it is the item's own paragraph, and after a paragraph line it continues it.
     """
-    fence = None
-    for line in markdown.splitlines():
+    fence, previous, in_list, in_code = None, "", False, False
+    for offset, line in enumerate(markdown.splitlines()):
         match = FENCE_RE.match(line)
         if fence:
             if match and match.group(2)[0] == fence[0] and len(match.group(2)) >= len(fence) and not match.group(3):
                 fence = None
+            previous = ""
             continue
         if match:
-            fence = match.group(2)
+            fence, previous, in_code = match.group(2), "", False
             continue
-        if line.startswith("    ") or TABLE_RULE_RE.match(line) or THEMATIC_BREAK_RE.match(line):
+        indented = line.startswith(("    ", "\t"))
+        if not line.strip():
+            previous = line
             continue
-        bare = re.sub(r"<[^>]*>", "", CODE_SPAN_RE.sub("", line))
-        if SMART_RE.search(bare):
+        if in_code and indented:
+            continue
+        in_code = False
+        if LIST_ITEM_START_RE.match(line):
+            in_list = True
+        elif not indented and not line.startswith(" "):
+            in_list = False
+        if indented and not in_list and not previous.strip():
+            in_code = True
+            continue
+        yield offset, line, previous
+        previous = line
+
+
+def _prose_text(line: str) -> str:
+    """The line without code spans and HTML tags, which pandoc's reader leaves as they are."""
+    return TAG_RE.sub("", CODE_SPAN_RE.sub("", line))
+
+
+def _has_smart_punctuation(markdown: str) -> bool:
+    """Whether Quarto's default reader would turn any of this text into typographic punctuation."""
+    for _, line, _ in _prose_lines(markdown):
+        if TABLE_RULE_RE.match(line) or THEMATIC_BREAK_RE.match(line):
+            continue
+        if SMART_RE.search(_prose_text(line)):
             return True
     return False
+
+
+def _is_parameters(options: dict) -> bool:
+    """Whether a chunk is tagged parameters: a tags list holding it, or tags: parameters."""
+    tags = options.get("tags")
+    return tags == "parameters" or (isinstance(tags, list) and "parameters" in tags)
 
 
 DEFAULT_OPTIONS = {"echo": True, "eval": True, "output": True, "include": True}
@@ -439,19 +478,8 @@ LIST_AFTER_PARAGRAPH = "a list or heading right after a paragraph line (add a bl
 
 def _pandoc_differences(markdown: str) -> list:
     """(line offset, feature) for markdown that pandoc's reader takes differently from GFM."""
-    found, fence, previous = [], None, ""
-    for offset, line in enumerate(markdown.splitlines()):
-        match = FENCE_RE.match(line)
-        if fence:
-            if match and match.group(2)[0] == fence[0] and len(match.group(2)) >= len(fence) and not match.group(3):
-                fence = None
-            previous = ""
-            continue
-        if match:
-            fence, previous = match.group(2), ""
-            continue
-        if line.startswith("    ") and not previous.strip():
-            continue
+    found = []
+    for offset, line, previous in _prose_lines(markdown):
         if (
             LIST_OR_HEADING_RE.match(line)
             and previous.strip()
@@ -459,14 +487,13 @@ def _pandoc_differences(markdown: str) -> list:
             and not TABLE_RULE_RE.match(previous)
         ):
             found.append((offset, LIST_AFTER_PARAGRAPH))
-        bare = re.sub(r"<[^>]*>", "", CODE_SPAN_RE.sub("", line))
+        bare = _prose_text(line)
         if SUBSUP_RE.search(bare):
             found.append((offset, "pandoc subscript or superscript"))
         if CITATION_RE.search(bare):
             found.append((offset, "citation"))
         if SPAN_RE.search(bare):
             found.append((offset, "bracketed span"))
-        previous = line
     return found
 
 
@@ -505,11 +532,13 @@ def render(path, params: dict | None = None, strict: bool = False, warn: Callabl
     path = Path(path)
     file = str(path)
     warn = warn or (lambda message: print(message, file=sys.stderr))
-    doc = parse_document(path.read_text(encoding="utf-8"), file)
+    doc = parse_document(path.read_text(encoding="utf-8-sig"), file)
     for message in doc.warnings:
         warn(message)
+    if strict and doc.warnings:
+        raise StrictError(list(doc.warnings))
     defaults = {**DEFAULT_OPTIONS, **doc.meta.get("execute", {})}
-    has_parameters = any(isinstance(b, Chunk) and "parameters" in (b.options.get("tags") or []) for b in doc.blocks)
+    has_parameters = any(isinstance(b, Chunk) and _is_parameters(b.options) for b in doc.blocks)
     if params and not has_parameters:
         raise ParameterError("parameters given but the document has no chunk tagged parameters")
 
@@ -530,7 +559,7 @@ def render(path, params: dict | None = None, strict: bool = False, warn: Callabl
         pieces.append(f"# {doc.meta['title']}")
     namespace = {"__name__": "__main__"}
     folder = str(path.resolve().parent)
-    saved_cwd, saved_path = os.getcwd(), list(sys.path)
+    saved_cwd, saved_path, saved_modules = os.getcwd(), list(sys.path), set(sys.modules)
     try:
         os.chdir(folder)
         sys.path.insert(0, folder)
@@ -555,7 +584,7 @@ def render(path, params: dict | None = None, strict: bool = False, warn: Callabl
                     raise RenderError(
                         f"{file}:{block.line}: chunk raised an error\n{traceback.format_exc()}", block.line
                     ) from None
-                if "parameters" in (block.options.get("tags") or []) and params:
+                if _is_parameters(block.options) and params:
                     namespace.update(params)
                 if options["output"] and options["include"]:
                     if errors:
@@ -573,6 +602,7 @@ def render(path, params: dict | None = None, strict: bool = False, warn: Callabl
                 elif options["output"]:
                     # Quarto writes printed text and a trailing value as two indented blocks with
                     # only a blank line between, which markdown reads as one block.
+                    printed = printed.lstrip("\n") if printed.strip() else ""
                     parts = [printed.rstrip("\n"), repr(value) if value is not None else ""]
                     text = "\n\n".join(part for part in parts if part)
                     if text:
@@ -582,6 +612,10 @@ def render(path, params: dict | None = None, strict: bool = False, warn: Callabl
     finally:
         os.chdir(saved_cwd)
         sys.path[:] = saved_path
+        for name in set(sys.modules) - saved_modules:
+            origin = getattr(sys.modules[name], "__file__", None) or ""
+            if origin and os.path.abspath(origin).startswith(folder + os.sep):
+                del sys.modules[name]
 
     parts = [piece.strip("\n") for piece in pieces]
     result = "\n\n".join(part for part in parts if part.strip()) + "\n"
